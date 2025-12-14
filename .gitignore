@@ -1,0 +1,13 @@
+echo faiss_index/ >> .gitignore
+echo .indexed_files.json >> .gitignore
+git add .gitignore Documents Utils
+echo .env >> .gitignore
+echo Utils/.env >> .gitignore
+
+.env
+Utils/.env
+faiss_index/
+*.index
+*.bin
+__pycache__/
+.env.*
