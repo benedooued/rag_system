@@ -17,7 +17,13 @@ from langchain_huggingface import HuggingFaceEndpoint
 from langchain_ollama import OllamaLLM
 from langchain_groq import ChatGroq
 from langchain_classic.chains import RetrievalQA
+
+
+from langchain_classic.chains import create_retrieval_chain
+from langchain_classic.chains.combine_documents import create_stuff_documents_chain
 from langchain_core.prompts import PromptTemplate  # Correct
+
+
 
 
 from dotenv import load_dotenv
@@ -33,20 +39,50 @@ FAISS_PATH = os.environ.get("FAISS_PATH")
 EMBEDDING_MODEL_NAME = os.environ.get("EMBEDDING_MODEL_NAME")
 LLM_MODEL = os.environ.get("LLM_MODEL")
 
-CHUNK_SIZE = 512
-CHUNK_OVERLAP = 50
+CHUNK_SIZE = 400
+CHUNK_OVERLAP = 80
 BATCH_SIZE = 5000 
 INDEXED_FILES_PATH = Path(".indexed_files.json")
 SUPPORTED_EXTENSIONS = ["pdf", "pptx", "docx", "png", "jpg", "jpeg", "bmp", "tif", "tiff", "txt", "html"]
 
 # --- Définition du Prompt Template pour la QA Chain (CORRECTIF de la NameError) ---
+# --- Définition du Prompt Template pour la QA Chain (CORRECTIF APPLIQUÉ) ---
 PROMPT_TEMPLATE = """
 Tu es un assistant expert et factuel. Réponds à la question uniquement en utilisant le contexte fourni. 
 Si la réponse n'est pas dans le contexte, dis que tu ne peux pas répondre avec les informations disponibles.
 Contexte: {context}
-Question: {question}
+Question: {input}  
 Réponse factuelle en français:
 """
+
+QUERY_REWRITE_PROMPT = """
+Tu es un assistant spécialisé en recherche documentaire.
+Reformule la question suivante pour qu’elle soit claire, précise,
+autonome et optimisée pour retrouver des documents techniques.
+
+Question originale:
+{question}
+
+Question reformulée:
+"""
+
+INTENT_PROMPT = """
+Classe la question suivante dans une seule catégorie parmi:
+- factuelle
+- procedurale
+- comparative
+- synthese
+- analyse
+
+Question:
+{question}
+
+Catégorie:
+"""
+
+
+
+
 
 # ------------------------------------------------------
 # --- Fonctions Utilitaires de Suivi (.indexed_files) ---
@@ -69,24 +105,50 @@ def save_indexed_files(indexed_files):
 # ------------------------------------------------------
 # 1. Load documents from folder (avec filtrage et extraction)
 # ------------------------------------------------------
-def load_new_documents(folder_path, uploaded_files_names):
+def load_new_documents(folder_path="Documents", uploaded_files_names=None):
     """
-    Charge les documents pour les fichiers listés dans uploaded_files_names.
-    Retourne la liste des documents (LangChain Document) et des noms de fichiers traités.
+    Charge les documents NOUVEAUX ou MODIFIÉS.
+    
+    Args:
+        folder_path (str): Le chemin où les fichiers uploadés ont été sauvegardés.
+        uploaded_files_names (list): Liste des noms de fichiers qui viennent d'être uploadés.
+        
+    Retourne la liste des documents LangChain et la liste des noms de fichiers traités.
     """
     new_docs = []
+    # Nous chargeons l'état des fichiers déjà indexés
+    indexed_files = load_indexed_files() 
     files_to_index = []
 
-    for filename in uploaded_files_names:
+    # Si aucune liste de noms n'est fournie, nous supposons qu'il faut scanner tout le dossier
+    # Mais dans le contexte Streamlit, on s'attend à recevoir saved_filenames.
+    if uploaded_files_names is None:
+        files_to_process = os.listdir(folder_path)
+        print("Avertissement: Pas de liste de fichiers fournie. Scanner tous les fichiers du dossier.")
+    else:
+        files_to_process = uploaded_files_names
+
+    # Boucle sur les fichiers à traiter
+    for filename in files_to_process:
         file_path = os.path.join(folder_path, filename)
         ext = filename.lower().split('.')[-1]
 
-        if not os.path.isfile(file_path) or ext not in SUPPORTED_EXTENSIONS:
+        if not os.path.isfile(file_path):
             continue
             
-        # Logique simplifiée ici : on ne traite que les fichiers qui viennent d'être uploadés,
-        # la vérification d'indexation est faite après dans add_new_chunks_to_db via le .indexed_files.json
-        
+        # 1. Vérifie si l'extension est supportée
+        if ext not in SUPPORTED_EXTENSIONS:
+            print(f"⚠ Ignoré (unsupported): {filename}")
+            continue
+            
+        # 2. LOGIQUE D'INDEXATION INCRÉMENTIELLE
+        if filename in indexed_files:
+            # Si le fichier est déjà dans le .json, on l'ignore.
+            print(f"⏩ Ignoré (déjà indexé): {filename}")
+            continue 
+
+        # --- Extraction des données pour les nouveaux fichiers ---
+        print(f"➕ Traitement du nouveau fichier : {filename}")
         text = ""
         try:
             if ext == "pdf":
@@ -101,30 +163,47 @@ def load_new_documents(folder_path, uploaded_files_names):
                 doc = docx.Document(file_path)
                 text = "\n".join([p.text for p in doc.paragraphs])
             elif ext in ["png", "jpg", "jpeg", "bmp", "tif", "tiff"]:
-                text = pytesseract.image_to_string(Image.open(file_path))
+                # Assurez-vous que pytesseract est bien importé
+                text = pytesseract.image_to_string(Image.open(file_path)) 
             elif ext in ["txt", "html"]:
                 with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
                     text = f.read()
 
             if text.strip():
-                new_docs.append(Document(page_content=text, metadata={"source": filename}))
-                files_to_index.append(filename)
+                # Nettoyage et création du Document LangChain
+                text = text.replace("\x00", "").strip()
+                new_docs.append(
+                    Document(
+                        page_content=text, 
+                        metadata={
+                            "source": filename,
+                            "extension": ext,
+                            "doc_type": ext,
+                            }
+                    )
+                )
+                files_to_index.append(filename) # Ajout à la liste des fichiers à marquer comme indexés
                 
         except Exception as e:
-             st.sidebar.error(f"Erreur de traitement de {filename}: {e}")
+            print(f"❌ Erreur de traitement de {filename}: {e}")
 
     return new_docs, files_to_index
-
 # ------------------------------------------------------
 # 2. Split documents
 # ------------------------------------------------------
 def split_docs(docs):
     """Découpe les documents en chunks."""
+    # Le reste du code reste inchangé
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=CHUNK_SIZE,
-        chunk_overlap=CHUNK_OVERLAP
-        )
+        chunk_size=CHUNK_SIZE, 
+        chunk_overlap=CHUNK_OVERLAP,
+        separators=["\n\n", "\n", ".", " ", ""]
+    )
     return splitter.split_documents(docs)
+
+
+
+
 
 # ------------------------------------------------------
 
@@ -171,6 +250,46 @@ def add_new_chunks_to_db(chunks, new_filenames, persist_directory=FAISS_PATH):
         save_indexed_files(indexed_files)
         
     return vectordb
+
+
+def rewrite_query(llm, question):
+    prompt = PromptTemplate(
+        template=QUERY_REWRITE_PROMPT,
+        input_variables=["question"]
+    )
+    chain = prompt | llm
+    rewritten = chain.invoke({"question": question})
+    return rewritten.strip()
+
+def detect_intent(llm, question):
+    prompt = PromptTemplate(
+        template=INTENT_PROMPT,
+        input_variables=["question"]
+    )
+    chain = prompt | llm
+    intent = chain.invoke({"question": question})
+    return intent.strip().lower()
+
+def get_k_by_intent(intent):
+    return {
+        "factuelle": 3,
+        "procedurale": 5,
+        "comparative": 6,
+        "synthese": 8,
+        "analyse": 7
+    }.get(intent, 4)
+
+
+def get_retriever(db, k=4):
+    return db.as_retriever(
+        search_type="mmr",
+        search_kwargs={
+            "k": k,
+            "lambda_mult": 0.5
+        }
+    )
+
+
 # ------------------------------------------------------
 # --- Initialisation des Composants RAG ---
 # ------------------------------------------------------
@@ -213,32 +332,21 @@ def load_rag_components():
 # ------------------------------------------------------
 # --- Définition de la Chaîne QA ---
 # ------------------------------------------------------
-def create_qa_chain(db, llm):
-    """Crée la chaîne de Récupération et de Question-Réponse (QA Chain)."""
-    
-    # Utilise la variable globale PROMPT_TEMPLATE
+def create_qa_chain(llm):
+    """Crée la chaîne QA (retriever injecté dynamiquement)."""
+
     qa_prompt = PromptTemplate(
-        template=PROMPT_TEMPLATE, 
-        input_variables=["context", "question"]
-    ) 
-    
-    retriever = db.as_retriever(
-        search_type="mmr", 
-        search_kwargs={
-            "k": 4,
-            "lambda_mult": 0.5
-        }
+        template=PROMPT_TEMPLATE,
+        input_variables=["context", "input"]
     )
-    
-    qa_chain = RetrievalQA.from_chain_type(
+
+    # Chaîne LLM + documents
+    combine_docs_chain = create_stuff_documents_chain(
         llm=llm,
-        chain_type="stuff",
-        retriever=retriever,
-        return_source_documents=True,
-        chain_type_kwargs={"prompt": qa_prompt}
-        
+        prompt=qa_prompt
     )
-    return qa_chain
+
+    return combine_docs_chain
 
 
 # =======================================================
@@ -302,23 +410,36 @@ if st.sidebar.button("Ajouter à la Base Vectorielle (Incrémentiel)"):
 db, llm = load_rag_components()
 
 if db and llm:
-    qa_chain = create_qa_chain(db, llm)
-    
-    # ... (Reste de l'interface de QA, inchangé) ...
-    query = st.text_input("Posez votre question sur les documents ingérés :", key="query_input")
+    query = st.text_input("Posez votre question sur les documents ingérés :")
 
     if query:
+        with st.spinner("⏳ Analyse de la requête..."):
+            rewritten_query = rewrite_query(llm, query)
+            intent = detect_intent(llm, rewritten_query)
+            k = get_k_by_intent(intent)
+
+        st.caption(f"🔎 Requête reformulée : {rewritten_query}")
+        st.caption(f"🎯 Intention détectée : {intent} | k = {k}")
+
+        retriever = get_retriever(db, k=k)
+
+        qa_chain = create_retrieval_chain(
+            retriever=retriever,
+            combine_docs_chain=create_qa_chain(llm)
+        )
+
         with st.spinner(f"⏳ Recherche de la réponse avec {LLM_MODEL}..."):
-            # Correction : Utilisation de la méthode standard 'invoke'
-            result = qa_chain.invoke({"query": query})
-            
-            st.subheader("Réponse de l'Assistant :")
-            st.success(result["result"])
-            
-            st.subheader("Sources de la Réponse (Top 3 Chunks) :")
-            for doc in result["source_documents"]:
-                st.markdown(f"> **Source :** `{doc.metadata.get('source', 'Inconnue')}`")
-                st.code(doc.page_content[:200] + '...')
+            result = qa_chain.invoke({"input": rewritten_query})
+
+        st.subheader("Réponse de l'Assistant :")
+        st.success(result["answer"])
+
+        st.subheader("Sources de la Réponse :")
+        for doc in result["context"]:
+            st.markdown(f"**Source :** `{doc.metadata.get('source', 'Inconnue')}`")
+            st.code(doc.page_content[:200] + "...")
+
+
 
 # Instructions
 st.sidebar.markdown("---")
